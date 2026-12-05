@@ -95,7 +95,7 @@ test("salle, utilisateurs, paramètres et import CSV", async ({ page }) => {
   await expect(page.getByText("Table ajoutée")).toBeVisible();
 
   await page.goto("/admin/users");
-  await page.getByRole("button", { name: "Nouvel utilisateur" }).click();
+  await page.getByRole("button", { name: "Compte avec e-mail" }).click();
   await field(page, "Prénom").fill("Test");
   await field(page, "Nom").fill(tag);
   await field(page, "Email").fill(`test-${tag}@manaresto.pf`);

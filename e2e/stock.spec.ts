@@ -13,7 +13,7 @@ test("stock : créer un ingrédient, enregistrer une perte, voir l'alerte", asyn
   await page.goto("/admin/stock");
   await page.getByRole("button", { name: "Nouvel ingrédient" }).click();
   await field(page, "Nom").fill(name);
-  await field(page, "Seuil d'alerte").fill("5");
+  await field(page, "Seuil d'alerte (pce)").fill("5");
   await field(page, "Coût moyen par unité (F)").fill("50");
   await page.getByRole("button", { name: "Enregistrer" }).click();
   await expect(page.getByText(/Ingrédient enregistré/)).toBeVisible();
