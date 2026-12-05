@@ -33,6 +33,7 @@ describe("programme de base et options payantes", () => {
 
   it("le restaurateur voit ses options et demande à en débloquer une ; l'équipe l'active depuis la console", async () => {
     await setOptionPrice("stock", 3000, admin);
+    await setOptionPrice("digital", null, admin); // la migration met 500 F partout : prix effacé = « sur demande »
     let list = await listOptions(base.org.id);
     expect(list.map((o) => [o.key, o.enabled])).toEqual(OPTION_KEYS.map((k) => [k, false]));
     expect(list.find((o) => o.key === "stock")!.monthly).toBe(3000);
