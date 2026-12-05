@@ -278,6 +278,8 @@ export function createGateway(options) {
     }
     const sent = record ? injectIds(req.method, pathname, body) : body;
     const headers = forwardHeaders(req, "local");
+    // Réponse locale lue par la passerelle (identité d'une connexion, ids d'une saisie) : jamais compressée (réseau local)
+    delete headers["accept-encoding"];
     const isStream = pathname.startsWith("/api/realtime");
     const capture = record || (req.method === "GET" && pathname.startsWith("/_next/static/"));
     const r = await send("local", { method: req.method, url: req.url, headers, body: sent, res, stream: isStream, capture });

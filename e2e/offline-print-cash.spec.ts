@@ -102,6 +102,7 @@ test("hors ligne : caisse ouverte, bon cuisine, tiroir et ticket imprimés sur p
     await page.getByTestId("print-receipt").click(); // le serveur est injoignable : ticket construit et imprimé par la tablette
     await expect.poll(() => received.slice(before).map((b) => b.toString("latin1")).join("")).toContain("TOTAL TTC");
     await page.getByRole("button", { name: "Terminer" }).click();
+    await page.waitForURL(/\/pos$/); // « Terminer » ramène au plan de salle : attendre avant d'ouvrir la caisse
 
     // Caisse : espèces théoriques tenues sur la tablette, clôture sans internet
     await page.goto("/pos/cash");
