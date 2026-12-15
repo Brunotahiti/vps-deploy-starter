@@ -3,7 +3,7 @@ import { resetDb } from "../setup/db";
 import { makeTenant } from "../setup/fixtures";
 import { prisma } from "@/server/db";
 import { addItem, cancelOrder, createOrder, getOrder, removeItem, sendCourse } from "@/server/services/orders";
-import { addMovement, applyInventory, createPurchaseOrder, getRecipe, listIngredients, listMovements, receivePurchaseOrder, sendPurchaseOrder, setRecipe, stockAlerts, stockReport, suggestPurchase, upsertIngredient, upsertSupplier, upsertSupplierProduct, cancelPurchaseOrder } from "@/server/services/stock";
+import { addMovement, applyInventory, createPurchaseOrder, getRecipe, listIngredients, listMovements, receivePurchaseOrder, sendPurchaseOrder, setRecipe, stockAlerts, stockReport, suggestPurchase, upsertIngredient, upsertSupplier, upsertSupplierProduct, cancelPurchaseOrder, updatePurchaseOrder } from "@/server/services/stock";
 import { getPosCatalog } from "@/server/services/catalog";
 
 let T: Awaited<ReturnType<typeof makeTenant>>;
@@ -140,5 +140,61 @@ describe("Phase 4 — stock", () => {
     expect(report.stockValue).toBeGreaterThan(0);
     expect(report.topLosses[0].name).toBe("Pain burger");
     expect(report.movementsCount).toBeGreaterThan(5);
+  });
+});
+
+describe("Fret dans le prix de revient", () => {
+  let riz: string, huile: string, supId: string, spRiz: string, spHuile: string;
+  const costOf = async (id: string) => (await listIngredients(T.est.id)).find((i) => i.id === id)!;
+
+  beforeAll(async () => {
+    riz = (await upsertIngredient(T.managerActor, { name: "Riz import", unit: "kg" })).id;
+    huile = (await upsertIngredient(T.managerActor, { name: "Huile import", unit: "l" })).id;
+    supId = (await upsertSupplier(T.managerActor, { name: "Import NZ" })).id;
+    spRiz = (await upsertSupplierProduct(T.managerActor, { supplierId: supId, ingredientId: riz, name: "Sac riz 20 kg", packSize: 20, lastPrice: 6000, packWeightKg: 20, packVolumeM3: 0.03 })).id;
+    spHuile = (await upsertSupplierProduct(T.managerActor, { supplierId: supId, ingredientId: huile, name: "Bidon huile 10 l", packSize: 10, lastPrice: 10000 })).id;
+  });
+  const lines = () => [{ supplierProductId: spRiz, quantity: 10 }, { supplierProductId: spHuile, quantity: 4 }];
+  const line = <L extends { supplierProductId: string }>(po: { lines: L[] }, sp: string) => po.lines.find((l) => l.supplierProductId === sp)!;
+
+  it("à la valeur : la part de fret entre dans le coût de l'ingrédient, le prix fournisseur reste hors fret", async () => {
+    let po = await createPurchaseOrder(T.managerActor, { supplierId: supId, lines: lines(), freight: 20000 });
+    expect(po.total).toBe(100000);
+    expect(po.freight).toBe(20000);
+    expect(po.freightMode).toBe("VALUE");
+    expect(po.landedTotal).toBe(120000);
+    expect(line(po, spRiz)).toMatchObject({ freightShare: 12000, landedUnitPrice: 7200 });
+    expect(line(po, spHuile)).toMatchObject({ freightShare: 8000, landedUnitPrice: 12000 });
+    po = await receivePurchaseOrder(T.managerActor, po.id, po.lines.map((l) => ({ lineId: l.id, receivedQty: l.quantity })));
+    expect(po.status).toBe("RECEIVED");
+    expect(await costOf(riz)).toMatchObject({ stockQty: 200, avgCost: 360, lastCost: 360 }); // (6000 + 1200) / 20
+    expect(await costOf(huile)).toMatchObject({ stockQty: 40, avgCost: 1200 }); // (10000 + 2000) / 10
+    const sp = await prisma.supplierProduct.findUniqueOrThrow({ where: { id: spRiz } });
+    expect(sp.lastPrice).toBe(6000);
+  });
+
+  it("au poids : refusé tant qu'un article n'a pas de poids, puis réparti au poids", async () => {
+    await expect(createPurchaseOrder(T.managerActor, { supplierId: supId, lines: lines(), freight: 20000, freightMode: "WEIGHT" })).rejects.toMatchObject({ code: "FREIGHT_BASIS_MISSING", message: expect.stringContaining("Bidon huile 10 l") });
+    await upsertSupplierProduct(T.managerActor, { id: spHuile, supplierId: supId, ingredientId: huile, name: "Bidon huile 10 l", packSize: 10, lastPrice: 10000, packWeightKg: 150 });
+    const po = await createPurchaseOrder(T.managerActor, { supplierId: supId, lines: lines(), freight: 20000, freightMode: "WEIGHT" });
+    expect(line(po, spRiz).freightShare).toBe(5000); // 200 kg sur 800 kg
+    expect(line(po, spHuile).freightShare).toBe(15000); // 600 kg
+    await expect(updatePurchaseOrder(T.managerActor, po.id, { freightMode: "VOLUME" })).rejects.toMatchObject({ code: "FREIGHT_BASIS_MISSING" });
+    await cancelPurchaseOrder(T.managerActor, po.id);
+  });
+
+  it("fret modifiable tant que rien n'est reçu ; réception en deux fois : tout le fret est appliqué", async () => {
+    let po = await createPurchaseOrder(T.managerActor, { supplierId: supId, lines: [{ supplierProductId: spRiz, quantity: 10 }], freight: 10000 });
+    po = await sendPurchaseOrder(T.managerActor, po.id);
+    po = await updatePurchaseOrder(T.managerActor, po.id, { freight: 15000, freightMode: "WEIGHT" });
+    expect(po.freight).toBe(15000);
+    expect(po.lines[0]).toMatchObject({ freightShare: 15000, landedUnitPrice: 7500 });
+    await expect(updatePurchaseOrder(T.managerActor, po.id, { notes: "x" })).rejects.toMatchObject({ code: "PO_LOCKED" });
+    po = await receivePurchaseOrder(T.managerActor, po.id, [{ lineId: po.lines[0].id, receivedQty: 5 }]);
+    await expect(updatePurchaseOrder(T.managerActor, po.id, { freight: 0 })).rejects.toMatchObject({ code: "PO_LOCKED" });
+    po = await receivePurchaseOrder(T.managerActor, po.id, [{ lineId: po.lines[0].id, receivedQty: 10 }]);
+    const moves = (await listMovements(T.est.id, { ingredientId: riz, kind: "PURCHASE" })).filter((m) => m.referenceId === po.id);
+    expect(moves.map((m) => [m.quantity, m.unitCost])).toEqual([[100, 375], [100, 375]]); // (6000 + 1500) / 20
+    expect(moves.reduce((a, m) => a + m.quantity * (m.unitCost! - 300), 0)).toBe(15000);
   });
 });
