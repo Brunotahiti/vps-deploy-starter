@@ -5,6 +5,7 @@ import { publish } from "@/server/realtime/bus";
 import { localDay } from "@/lib/dates";
 import type { Actor } from "./orders";
 import { pourWine, type Pour } from "./wine-pour";
+import { allocateFreight, landedUnitPrice, type FreightMode } from "@/lib/freight";
 import type { InventoryMovementKind, Prisma, PurchaseOrderStatus } from "@/generated/prisma/client";
 
 /**
@@ -13,6 +14,8 @@ import type { InventoryMovementKind, Prisma, PurchaseOrderStatus } from "@/gener
  * Quantités : Decimal(14,3) en base, nombres côté API. Coûts : entiers XPF par unité d'ingrédient.
  */
 const n = (d: Prisma.Decimal | number | string | null | undefined) => (d === null || d === undefined ? 0 : Number(d));
+/** Decimal facultatif → nombre ou null (poids et volume du colis). */
+const nn = (d: Prisma.Decimal | number | null | undefined) => (d === null || d === undefined ? null : Number(d));
 const round3 = (x: number) => Math.round(x * 1000) / 1000;
 
 export const UNITS = ["pce", "g", "kg", "ml", "l", "cl", "portion"] as const;
@@ -339,15 +342,15 @@ export async function archiveSupplier(actor: Actor, id: string) {
 
 export async function listSupplierProducts(establishmentId: string, supplierId?: string) {
   const rows = await prisma.supplierProduct.findMany({ where: { supplier: { establishmentId }, ...(supplierId ? { supplierId } : {}) }, orderBy: { name: "asc" }, include: { ingredient: { select: { id: true, name: true, unit: true, stockQty: true, stockMin: true } }, product: { select: { id: true, name: true } }, supplier: { select: { id: true, name: true } } } });
-  return rows.map((r) => ({ ...r, packSize: n(r.packSize), ingredient: r.ingredient ? { ...r.ingredient, stockQty: n(r.ingredient.stockQty), stockMin: n(r.ingredient.stockMin) } : null }));
+  return rows.map((r) => ({ ...r, packSize: n(r.packSize), packWeightKg: nn(r.packWeightKg), packVolumeM3: nn(r.packVolumeM3), ingredient: r.ingredient ? { ...r.ingredient, stockQty: n(r.ingredient.stockQty), stockMin: n(r.ingredient.stockMin) } : null }));
 }
 
-export async function upsertSupplierProduct(actor: Actor, input: { id?: string; supplierId: string; ingredientId?: string | null; productId?: string | null; reference?: string | null; name: string; packSize?: number; lastPrice?: number }) {
+export async function upsertSupplierProduct(actor: Actor, input: { id?: string; supplierId: string; ingredientId?: string | null; productId?: string | null; reference?: string | null; name: string; packSize?: number; lastPrice?: number; packWeightKg?: number | null; packVolumeM3?: number | null }) {
   const supplier = await prisma.supplier.findFirst({ where: { id: input.supplierId, establishmentId: actor.establishmentId } });
   if (!supplier) throw new ApiError(404, "NOT_FOUND", "Fournisseur introuvable");
   if (input.ingredientId && !(await prisma.ingredient.findFirst({ where: { id: input.ingredientId, establishmentId: actor.establishmentId } }))) throw new ApiError(400, "BAD_INGREDIENT", "Ingrédient inconnu");
   if (input.productId && !(await prisma.product.findFirst({ where: { id: input.productId, establishmentId: actor.establishmentId } }))) throw new ApiError(400, "BAD_PRODUCT", "Produit inconnu");
-  const data = { supplierId: input.supplierId, ingredientId: input.ingredientId ?? null, productId: input.productId ?? null, reference: input.reference ?? null, name: input.name, packSize: input.packSize ?? 1, lastPrice: input.lastPrice ?? 0 };
+  const data = { supplierId: input.supplierId, ingredientId: input.ingredientId ?? null, productId: input.productId ?? null, reference: input.reference ?? null, name: input.name, packSize: input.packSize ?? 1, lastPrice: input.lastPrice ?? 0, packWeightKg: input.packWeightKg, packVolumeM3: input.packVolumeM3 }; // poids et volume : non transmis = inchangés
   if (input.id) {
     const existing = await prisma.supplierProduct.findFirst({ where: { id: input.id, supplier: { establishmentId: actor.establishmentId } } });
     if (!existing) throw new ApiError(404, "NOT_FOUND", "Article fournisseur introuvable");
@@ -366,8 +369,11 @@ export async function deleteSupplierProduct(actor: Actor, id: string) {
 // ------------------------------------------------------------------ Bons de commande
 const poInclude = { supplier: { select: { id: true, name: true, email: true, phone: true } }, lines: { include: { supplierProduct: { include: { ingredient: { select: { id: true, name: true, unit: true } } } } } } } satisfies Prisma.PurchaseOrderInclude;
 
+/** Chaque ligne porte sa part de fret (`freightShare`) et le prix de revient d'un colis (`landedUnitPrice`). */
 function mapPo(po: Prisma.PurchaseOrderGetPayload<{ include: typeof poInclude }>) {
-  return { ...po, lines: po.lines.map((l) => ({ ...l, quantity: n(l.quantity), receivedQty: n(l.receivedQty), lineTotal: Math.round(n(l.quantity) * l.unitPrice), supplierProduct: { ...l.supplierProduct, packSize: n(l.supplierProduct.packSize) } })) };
+  const lines = po.lines.map((l) => ({ ...l, quantity: n(l.quantity), receivedQty: n(l.receivedQty), lineTotal: Math.round(n(l.quantity) * l.unitPrice), supplierProduct: { ...l.supplierProduct, packSize: n(l.supplierProduct.packSize), packWeightKg: nn(l.supplierProduct.packWeightKg), packVolumeM3: nn(l.supplierProduct.packVolumeM3) } }));
+  const shares = allocateFreight(po.freight, po.freightMode, lines.map((l) => ({ quantity: l.quantity, unitPrice: l.unitPrice, packWeightKg: l.supplierProduct.packWeightKg, packVolumeM3: l.supplierProduct.packVolumeM3 })));
+  return { ...po, landedTotal: po.total + po.freight, lines: lines.map((l, i) => ({ ...l, freightShare: shares[i], landedUnitPrice: landedUnitPrice(l.unitPrice, shares[i], l.quantity) })) };
 }
 
 export async function listPurchaseOrders(establishmentId: string, opts: { status?: PurchaseOrderStatus; take?: number } = {}) {
@@ -396,28 +402,43 @@ async function validateLines(establishmentId: string, supplierId: string, lines:
   return lines.filter((l) => l.quantity > 0).map((l) => { const sp = sps.find((s) => s.id === l.supplierProductId)!; return { supplierProductId: sp.id, quantity: l.quantity, unitPrice: l.unitPrice ?? sp.lastPrice }; });
 }
 
-export async function createPurchaseOrder(actor: Actor, input: { supplierId: string; expectedAt?: string | null; notes?: string | null; lines: PoLineInput[] }) {
+/** Répartir au poids ou au volume suppose que chaque article de la commande porte la donnée : sinon on nomme ceux à compléter. */
+async function assertFreightBasis(mode: FreightMode, supplierProductIds: string[]) {
+  if (mode === "VALUE") return;
+  const sps = await prisma.supplierProduct.findMany({ where: { id: { in: supplierProductIds } }, select: { name: true, packWeightKg: true, packVolumeM3: true }, orderBy: { name: "asc" } });
+  const missing = sps.filter((s) => !((mode === "WEIGHT" ? nn(s.packWeightKg) : nn(s.packVolumeM3)) ?? 0)).map((s) => s.name);
+  if (missing.length) throw new ApiError(400, "FREIGHT_BASIS_MISSING", `Répartition au ${mode === "WEIGHT" ? "poids" : "volume"} impossible : renseignez le ${mode === "WEIGHT" ? "poids" : "volume"} du colis pour ${missing.join(", ")}`);
+}
+
+export async function createPurchaseOrder(actor: Actor, input: { supplierId: string; expectedAt?: string | null; notes?: string | null; lines: PoLineInput[]; freight?: number; freightMode?: FreightMode }) {
   const supplier = await prisma.supplier.findFirst({ where: { id: input.supplierId, establishmentId: actor.establishmentId } });
   if (!supplier) throw new ApiError(404, "NOT_FOUND", "Fournisseur introuvable");
   const est = await prisma.establishment.findUniqueOrThrow({ where: { id: actor.establishmentId }, select: { timezone: true } });
   const lines = await validateLines(actor.establishmentId, input.supplierId, input.lines);
   if (lines.length === 0) throw new ApiError(400, "NO_LINES", "Ajoutez au moins une ligne");
+  await assertFreightBasis(input.freightMode ?? "VALUE", lines.map((l) => l.supplierProductId));
   const po = await prisma.$transaction(async (tx) => {
     const number = await nextPoNumber(tx, actor.establishmentId, est.timezone);
-    const created = await tx.purchaseOrder.create({ data: { establishmentId: actor.establishmentId, supplierId: input.supplierId, number, expectedAt: input.expectedAt ? new Date(input.expectedAt) : null, notes: input.notes ?? null, total: lines.reduce((a, l) => a + Math.round(l.quantity * l.unitPrice), 0), lines: { create: lines } } });
-    await audit({ ...actor, action: "purchase_order.create", entityType: "purchase_order", entityId: created.id, newValue: { number, supplier: supplier.name, total: created.total } }, tx);
+    const created = await tx.purchaseOrder.create({ data: { establishmentId: actor.establishmentId, supplierId: input.supplierId, number, expectedAt: input.expectedAt ? new Date(input.expectedAt) : null, notes: input.notes ?? null, total: lines.reduce((a, l) => a + Math.round(l.quantity * l.unitPrice), 0), freight: input.freight ?? 0, freightMode: input.freightMode ?? "VALUE", lines: { create: lines } } });
+    await audit({ ...actor, action: "purchase_order.create", entityType: "purchase_order", entityId: created.id, newValue: { number, supplier: supplier.name, total: created.total, freight: created.freight, freightMode: created.freightMode } }, tx);
     return created;
   });
   return getPurchaseOrder(actor.establishmentId, po.id);
 }
 
-export async function updatePurchaseOrder(actor: Actor, id: string, input: { expectedAt?: string | null; notes?: string | null; lines?: PoLineInput[] }) {
+/** Un brouillon se modifie en entier ; sur un bon envoyé, seul le fret (montant et répartition) reste modifiable tant que rien n'est reçu. */
+export async function updatePurchaseOrder(actor: Actor, id: string, input: { expectedAt?: string | null; notes?: string | null; lines?: PoLineInput[]; freight?: number; freightMode?: FreightMode }) {
   const po = await getPurchaseOrder(actor.establishmentId, id);
-  if (po.status !== "DRAFT") throw new ApiError(409, "PO_LOCKED", "Seul un brouillon peut être modifié");
+  const freightOnly = input.expectedAt === undefined && input.notes === undefined && input.lines === undefined && (input.freight !== undefined || input.freightMode !== undefined);
+  if (po.status === "SENT" && !freightOnly) throw new ApiError(409, "PO_LOCKED", "Sur un bon envoyé, seul le fret peut être modifié");
+  if (po.status !== "DRAFT" && po.status !== "SENT") throw new ApiError(409, "PO_LOCKED", po.status === "CANCELLED" ? "Ce bon est annulé" : "Le fret ne peut plus être modifié après une réception");
   const lines = input.lines ? await validateLines(actor.establishmentId, po.supplierId, input.lines) : null;
+  if (lines && lines.length === 0) throw new ApiError(400, "NO_LINES", "Ajoutez au moins une ligne");
+  await assertFreightBasis(input.freightMode ?? po.freightMode, (lines ?? po.lines).map((l) => l.supplierProductId));
   await prisma.$transaction(async (tx) => {
     if (lines) { await tx.purchaseOrderLine.deleteMany({ where: { purchaseOrderId: id } }); await tx.purchaseOrderLine.createMany({ data: lines.map((l) => ({ ...l, purchaseOrderId: id })) }); }
-    await tx.purchaseOrder.update({ where: { id }, data: { expectedAt: input.expectedAt === undefined ? undefined : input.expectedAt ? new Date(input.expectedAt) : null, notes: input.notes, ...(lines ? { total: lines.reduce((a, l) => a + Math.round(l.quantity * l.unitPrice), 0) } : {}) } });
+    await tx.purchaseOrder.update({ where: { id }, data: { expectedAt: input.expectedAt === undefined ? undefined : input.expectedAt ? new Date(input.expectedAt) : null, notes: input.notes, freight: input.freight, freightMode: input.freightMode, ...(lines ? { total: lines.reduce((a, l) => a + Math.round(l.quantity * l.unitPrice), 0) } : {}) } });
+    if (freightOnly) await audit({ ...actor, action: "purchase_order.freight", entityType: "purchase_order", entityId: id, oldValue: { freight: po.freight, freightMode: po.freightMode }, newValue: { number: po.number, freight: input.freight ?? po.freight, freightMode: input.freightMode ?? po.freightMode } }, tx);
   });
   return getPurchaseOrder(actor.establishmentId, id);
 }
@@ -430,7 +451,7 @@ export async function sendPurchaseOrder(actor: Actor, id: string) {
   return getPurchaseOrder(actor.establishmentId, id);
 }
 
-/** Réception (totale ou partielle) : entrées en stock au prix du bon, mise à jour des prix fournisseur. */
+/** Réception (totale ou partielle) : entrées en stock au prix de revient (prix du bon + part de fret), mise à jour des prix fournisseur (hors fret). */
 export async function receivePurchaseOrder(actor: Actor, id: string, received: { lineId: string; receivedQty: number }[]) {
   const po = await getPurchaseOrder(actor.establishmentId, id);
   if (po.status === "CANCELLED" || po.status === "RECEIVED") throw new ApiError(409, "PO_CLOSED", "Ce bon est clôturé");
@@ -448,7 +469,9 @@ export async function receivePurchaseOrder(actor: Actor, id: string, received: {
       if (delta <= 0) continue;
       await tx.purchaseOrderLine.update({ where: { id: line.id }, data: { receivedQty: r.receivedQty } });
       const sp = line.supplierProduct;
-      const unitCost = sp.packSize > 0 ? Math.round(line.unitPrice / sp.packSize) : line.unitPrice;
+      // Prix de revient : la part de fret de la ligne, ramenée au colis, s'ajoute au prix d'achat (fret nul → coût inchangé)
+      const landed = line.quantity > 0 ? line.unitPrice + line.freightShare / line.quantity : line.unitPrice;
+      const unitCost = Math.round(sp.packSize > 0 ? landed / sp.packSize : landed);
       if (sp.ingredientId) await applyMovement(tx, { establishmentId: actor.establishmentId, ingredientId: sp.ingredientId, userId: actor.userId, kind: "PURCHASE", quantity: delta * sp.packSize, unitCost, reason: `Réception ${po.number}`, referenceId: po.id });
       if (sp.productId) await tx.product.update({ where: { id: sp.productId }, data: { stockQty: { increment: Math.round(delta * sp.packSize) } } });
       await tx.supplierProduct.update({ where: { id: sp.id }, data: { lastPrice: line.unitPrice, avgPrice: sp.avgPrice ? Math.round((sp.avgPrice + line.unitPrice) / 2) : line.unitPrice } });

@@ -1372,6 +1372,9 @@ model SupplierProduct {
   packSize     Decimal  @default(1) @map("pack_size") @db.Decimal(14, 3)
   lastPrice    Int      @default(0) @map("last_price")
   avgPrice     Int      @default(0) @map("avg_price")
+  /// Poids d'un colis (kg) et volume d'un colis (m³) : servent à répartir le fret d'une commande
+  packWeightKg Decimal? @map("pack_weight_kg") @db.Decimal(12, 3)
+  packVolumeM3 Decimal? @map("pack_volume_m3") @db.Decimal(12, 5)
   updatedAt    DateTime @updatedAt @map("updated_at")
 
   supplier   Supplier            @relation(fields: [supplierId], references: [id], onDelete: Cascade)
@@ -1391,6 +1394,13 @@ enum PurchaseOrderStatus {
   CANCELLED
 }
 
+/// Clé de répartition du fret d'une commande entre ses lignes
+enum FreightMode {
+  VALUE
+  WEIGHT
+  VOLUME
+}
+
 model PurchaseOrder {
   id              String              @id @default(uuid()) @db.Uuid
   establishmentId String              @map("establishment_id") @db.Uuid
@@ -1399,7 +1409,10 @@ model PurchaseOrder {
   status          PurchaseOrderStatus @default(DRAFT)
   expectedAt      DateTime?           @map("expected_at")
   receivedAt      DateTime?           @map("received_at")
-  total           Int                 @default(0)
+  total           Int                 @default(0) // total marchandise, hors fret
+  /// Fret et frais d'approche de l'arrivage (F) : répartis entre les lignes à la réception, ils entrent dans le coût des ingrédients
+  freight         Int                 @default(0)
+  freightMode     FreightMode         @default(VALUE) @map("freight_mode")
   notes           String?
   createdAt       DateTime            @default(now()) @map("created_at")
   updatedAt       DateTime            @updatedAt @map("updated_at")
