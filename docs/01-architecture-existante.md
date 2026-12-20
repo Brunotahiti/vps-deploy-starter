@@ -10,7 +10,7 @@ Le dépôt `vps-deploy-starter` était un **template de déploiement**, sans auc
 | `Dockerfile.next` / `.node` / `.python` / `.static` | Quatre Dockerfiles au choix ; `Dockerfile.next` = build Next.js standalone multi-étapes sur Node 22 Alpine (pnpm/yarn/npm détectés par lockfile). |
 | `compose-postgres-snippet.yml` | Service Postgres 16 alpine sur réseau interne, healthcheck, volume nommé. |
 | `init.sh` | Assistant interactif de substitution des placeholders et sélection du Dockerfile. |
-| `scripts/db-backup.sh`, `db-restore.sh` | Dump `pg_dump | gzip` avec rétention 14 jours, restauration interactive. |
+| `scripts/db-backup.sh`, `db-restore.sh` | Dump `pg_dump | gzip` trois fois par jour avec rétention 14 jours, copie chiffrée hors serveur (Scaleway : `backup-scaleway-setup.sh`, `backup-remote-fetch.sh`), restauration interactive. |
 | `scripts/setup-ci.sh`, `sync-to-vps.sh` | Clé SSH dédiée + secrets GitHub, rsync manuel de secours. |
 | `.github/workflows/deploy.yml` | Au push sur `main` : rsync vers le VPS, `docker compose build && up -d`, vérification HTTP. |
 | `.env.vps.example` | Variables d'environnement de production. |
