@@ -7,6 +7,18 @@ umask 077
 
 cd "$(dirname "$0")/.."
 
+# Un échec, quel qu'il soit, prévient par e-mail (scripts/backup-alert.sh) : le script se relance lui-même
+# en gardant sa sortie, et envoie la fin du journal si l'exécution se termine en erreur. NO_ALERT=1 : sans e-mail.
+if [ -z "${BACKUP_INNER:-}" ]; then
+  RUN_LOG=$(mktemp); trap 'rm -f "$RUN_LOG"' EXIT
+  STATUS=0
+  BACKUP_INNER=1 bash scripts/db-backup.sh 2>&1 | tee "$RUN_LOG" || STATUS=${PIPESTATUS[0]}
+  if [ "$STATUS" -ne 0 ] && [ -z "${NO_ALERT:-}" ]; then
+    bash scripts/backup-alert.sh "$RUN_LOG" || true
+  fi
+  exit "$STATUS"
+fi
+
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/manaresto}"
 RETENTION_DAYS="${RETENTION_DAYS:-14}"
 TIMESTAMP=$(date -u +%Y%m%d-%H%M%S)
