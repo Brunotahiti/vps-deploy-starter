@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Sauvegarde quotidienne de la base Postgres.
-# À ajouter au crontab : 0 3 * * * /opt/manaresto/scripts/db-backup.sh
+# Sauvegarde de la base Postgres, trois fois par jour (3 h, 11 h et 19 h, heure de Tahiti).
+# Planifiée par le déploiement (crontab du serveur, en UTC) : 0 5,13,21 * * * /opt/manaresto/scripts/db-backup.sh
 set -euo pipefail
 # Sauvegardes lisibles par l'administrateur seul (elles contiennent toute la base)
 umask 077
@@ -20,6 +20,7 @@ trap 'rm -f "$FILE"' ERR
 # Dump via le container (utilisateur/base lus depuis .env si présent)
 if [ -f .env ]; then set -a; . ./.env; set +a; fi
 PG_USER="${POSTGRES_USER:-manaresto}"; PG_DB="${POSTGRES_DB:-manaresto}"
+. scripts/backup-remote-lib.sh
 if [ -n "${BACKUP_PASSPHRASE:-}" ]; then
   # Sauvegarde chiffrée (AES-256, mot de passe dans BACKUP_PASSPHRASE)
   FILE="$FILE.enc"
@@ -34,19 +35,19 @@ if [ -z "${BACKUP_PASSPHRASE:-}" ]; then gzip -t "$FILE"; fi
 echo "✓ Backup → $FILE ($(du -h "$FILE" | cut -f1))"
 trap - ERR # la sauvegarde locale est valide : plus rien ne doit la supprimer
 
-# Copie hors du serveur (BACKUP_REMOTE, ex. « b2:manaresto-sauvegardes ») : si le serveur est perdu, les sauvegardes ne le sont pas.
-# rclone tourne dans Docker (rien à installer) ; configuration une seule fois avec scripts/backup-remote-setup.sh.
+# Copie hors du serveur : si le serveur est perdu, les sauvegardes ne le sont pas.
+# Scaleway : clés SCW_ACCESS_KEY / SCW_SECRET_KEY dans .env (scripts/backup-scaleway-setup.sh, depuis le Mac) → bucket « manaresto ».
+# Autre stockage : BACKUP_REMOTE (ex. « b2:manaresto-sauvegardes ») configuré une fois avec scripts/backup-remote-setup.sh.
 # Les sauvegardes contiennent les données des clients des restaurants : elles ne quittent le serveur que chiffrées.
 if [ -n "${BACKUP_REMOTE:-}" ] && [ -z "${SKIP_REMOTE:-}" ]; then
   if [ -z "${BACKUP_PASSPHRASE:-}" ]; then
     echo "✗ Copie hors serveur refusée : définissez BACKUP_PASSPHRASE dans .env pour chiffrer les sauvegardes"; exit 1
   fi
-  RCLONE=(docker run --rm -v "$BACKUP_DIR:/data:ro" -v "${RCLONE_CONFIG_DIR:-/root/.config/rclone}:/config/rclone" rclone/rclone:1)
-  "${RCLONE[@]}" copyto "/data/$(basename "$FILE")" "$BACKUP_REMOTE/$(basename "$FILE")" --retries 5 \
+  rclone_run ro copyto "/data/$(basename "$FILE")" "$BACKUP_REMOTE/$(basename "$FILE")" --retries 5 \
     || { echo "✗ Copie hors serveur échouée (la sauvegarde locale est conservée : $FILE)"; exit 1; }
   echo "✓ Copie hors serveur → $BACKUP_REMOTE"
-  # Côté distant, conservation plus longue qu'en local
-  "${RCLONE[@]}" delete "$BACKUP_REMOTE" --min-age "${REMOTE_RETENTION_DAYS:-90}d" --include "manaresto-*" >/dev/null 2>&1 || true
+  # Côté distant, conservation plus longue qu'en local (seuls les fichiers de sauvegarde de ce dossier, jamais ses sous-dossiers)
+  rclone_run ro delete "$BACKUP_REMOTE" --max-depth 1 --min-age "${REMOTE_RETENTION_DAYS:-90}d" --include "manaresto-*" >/dev/null 2>&1 || true
 fi
 
 # Nettoyer les anciens backups
